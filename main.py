@@ -450,3 +450,58 @@ async def ws_telemetry(websocket: WebSocket, token: str = Query(default="")):
         pass
     finally:
         engine.hud_clients.discard(websocket)
+
+# ============================================================
+# BITACORA DE ACUSES (ACK) - sincroniza HUD entre dispositivos
+# ============================================================
+import sqlite3
+from datetime import datetime, timezone
+
+ACK_DB = os.getenv("ACK_DB_PATH", "/tmp/acks.db")
+
+def _ack_conn():
+    conn = sqlite3.connect(ACK_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS acks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            operador TEXT NOT NULL,
+            canal TEXT NOT NULL,
+            nota TEXT DEFAULT '',
+            creado_en TEXT NOT NULL
+        )
+    """)
+    return conn
+
+class AckIn(BaseModel):
+    operador: str
+    canal: str
+    nota: Optional[str] = ""
+
+@app.post("/api/ack")
+async def crear_ack(ack: AckIn):
+    operador = ack.operador.strip()[:60]
+    canal = ack.canal.strip()[:60]
+    if not operador or not canal:
+        raise HTTPException(status_code=422, detail="operador y canal requeridos")
+    creado = datetime.now(timezone.utc).isoformat()
+    with _ack_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO acks (operador, canal, nota, creado_en) VALUES (?, ?, ?, ?)",
+            (operador, canal, (ack.nota or "").strip()[:300], creado),
+        )
+        ack_id = cur.lastrowid
+    logger.info(f"ACK registrado id={ack_id} operador={operador} canal={canal}")
+    return {"ok": True, "id": ack_id, "operador": operador,
+            "canal": canal, "nota": ack.nota, "creado_en": creado}
+
+@app.get("/api/ack")
+async def listar_acks(limit: int = 100):
+    limit = max(1, min(limit, 500))
+    with _ack_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, operador, canal, nota, creado_en FROM acks ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    acks = [dict(r) for r in rows]
+    return {"ok": True, "total": len(acks), "acks": acks}
